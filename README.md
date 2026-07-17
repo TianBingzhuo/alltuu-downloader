@@ -1,5 +1,7 @@
 # Alltuu Photo Downloader / 喔图相册下载整理工具
 
+[![CI](https://github.com/TianBingzhuo/alltuu-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/TianBingzhuo/alltuu-downloader/actions/workflows/ci.yml)
+
 这是一个面向 Alltuu（喔图）相册的命令行下载整理工具。网页端在批量操作时仍可能向浏览器逐个提交文件；这个程序把用户已有权限范围内的下载任务整理成一个可恢复的本地队列，并自动处理分段、文件名和失败重试。
 
 This command-line tool organizes downloads from Alltuu albums that the user is already authorized to access. It turns the browser-accessible download workflow into a resumable local queue with segment discovery, predictable filenames, progress reporting, and retry handling.
