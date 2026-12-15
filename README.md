@@ -27,7 +27,7 @@ A command-line tool for albums you have permission to download. Rerun a job to s
 - Discovers the date or photographer segments exposed by the loaded album page.
 - Selects the highest-quality HTTPS image URL made available to the page.
 - Downloads with a conservative default of four concurrent requests.
-- Writes to `.part` files and renames them only after a complete response.
+- Stages each attempt in its own `.part` file and publishes only to an unoccupied filename.
 - Reuses deterministic filenames and skips existing targets larger than 100 bytes on later runs.
 - Respects `Retry-After` responses and records failures in `failed-downloads.json`.
 - Restricts album input to HTTPS Alltuu URLs or a bare 32-character album ID.
@@ -90,13 +90,17 @@ python alltuu_downloader.py "<authorized-album-url>" --no-headless
 
 The program loads the supplied album page in Edge and observes photo metadata that the page itself receives. It discovers available album segments, switches or scrolls through those segments, and collects the image URLs exposed to the current browser session. The downloader then saves those files through `aiohttp`.
 
-Alltuu's page structure is not a public API contract, so a future website update may require corresponding changes here. Version 3.2.0 is designed around the page structure observed in June 2026.
+Alltuu's page structure is not a public API contract, so a future website update may require corresponding changes here. Version 3.2.1 retains the page assumptions from June 2026. The maintenance tests use synthetic data.
 
 ## File progress, retries and failures
 
 Target names are assigned before concurrent downloads start. Duplicate source names receive a stable photo ID or sequence suffix, which prevents workers from overwriting one another.
 
-Each response is streamed to `filename.ext.part`. The temporary file is replaced atomically only after enough data has been received. Running the same command again skips existing targets larger than 100 bytes. This is a size heuristic. Partial downloads start over, and the tool does not verify existing files by checksum.
+Each attempt streams to a unique `.alltuu-*.part` file in the album directory. The downloader checks the response type, a 101-byte minimum and any declared length for an unencoded body. It does not decode the image or verify a checksum. On Windows, publication uses a no-overwrite rename. Other platforms require a filesystem with hard-link support.
+
+An existing regular file larger than 100 bytes is skipped by size alone. Smaller files, directories and links at the destination are left in place and counted as failures. Inspect them before retrying. Use separate output roots for different albums with the same title. Retries start from the beginning. Cancellation cleans up the current attempt's temporary file. A forced process termination may leave a file behind.
+
+Only direct HTTPS image responses are accepted. Redirects and permanent HTTP errors are reported. For HTTP 408, 429 and 5xx, a valid `Retry-After` of up to 60 seconds is honored within the attempt budget. A longer wait is reported for a later run.
 
 File progress counts processed items including skips and failures. The separate transfer counter measures image payload bytes received during this run, including retries. Skipping an existing file adds zero bytes. If some sizes are missing, the album estimate is shown as unknown. Remaining failures are summarized without storing signed download URLs:
 
@@ -107,9 +111,13 @@ album-folder/
 └── failed-downloads.json
 ```
 
+The report is replaced atomically after a failed batch and cleared after a complete successful batch. An unrelated file in its place is preserved. If it blocks a report, the command fails so you can choose a different directory. The report may include private filenames. Review it before sharing.
+
+Exit status is 0 when all discovered records are downloaded or skipped, 1 for failures including missing URLs or a reported segment error, 2 for invalid command-line options and 130 for an interrupt. A segment count is an estimate. Overlap between segments can reduce the unique record count, so this discrepancy produces a warning. A successful exit cannot prove that the page exposed every photo.
+
 ## Testing
 
-The repository includes offline regression tests for URL validation, safe output paths, duplicate naming, retry parsing, streaming writes, skips, retries and byte accounting.
+The offline tests cover URL parsing, duplicate naming, output conflicts, cancellation, report replacement, HTTP retries, progress counters and command exit status. Browser fixtures check the Python control flow without contacting Alltuu or executing page scripts.
 
 ```bash
 python -m unittest discover -s tests -v
@@ -138,9 +146,9 @@ Do not use this project to evade authentication, access controls, payment requir
 - 自动整理当前页面能够访问到的相册分段；
 - 优先选择页面提供的原图、大图或其他可用 HTTPS 地址；
 - 默认四路并发，可主动降低并发和增加请求间隔；
-- 使用临时文件写入，下载完整后再正式保存；
-- 文件名稳定，重跑时按大小跳过超过 100 字节的已有目标文件。部分文件会重新下载，跳过前没有校验哈希。
-- 对限流响应进行等待，失败项目写入本地清单；
+- 每次尝试使用独立的临时文件，通过响应类型、最低大小及可用的未编码长度检查后才保存。只接受直接返回的 HTTPS 图片请求，重定向会报告失败。
+- 大于 100 字节的同名普通文件按大小跳过，未校验哈希。更小的文件、目录或链接会保留并报告失败，请先检查。同名相册建议指定不同的输出目录。
+- 重试从头开始。遇到限流且服务器要求等待超过 60 秒时，留待下次重跑。失败清单可能含私人文件名，请勿直接公开。
 - 仅接受喔图 HTTPS 相册链接或 32 位相册 ID。
 
 ### 基本命令
@@ -156,6 +164,8 @@ python alltuu_downloader.py "<你有权访问的相册链接>" -w 2 --request-de
 ```
 
 ### 使用边界
+
+下载或跳过全部已发现记录时返回 0，失败、缺少可用链接或明确的分段错误返回 1，命令行选项错误返回 2，中断返回 130。分段计数可能重复，数量不足时单独提示。程序无法保证页面已返回相册全部内容。非 Windows 平台需使用支持硬链接的文件系统。
 
 这个工具不会替用户登录，不会破解密码，不会去除水印，也不会让浏览器取得原本不可访问的照片。请只下载本人拥有或已经取得授权的内容，并遵守平台规则、摄影师版权和照片中人物的隐私权。
 

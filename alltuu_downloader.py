@@ -19,17 +19,21 @@ import os
 import re
 import json
 import time
+import math
 import asyncio
 import argparse
+import tempfile
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 from rich import filesize
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape
 from rich.progress import (
     Progress,
     SpinnerColumn,
@@ -64,7 +68,10 @@ MAX_PAGES_PER_SEG = 100    # Max pages per segment
 SCROLL_STALE = 8           # Stop scrolling after N stale rounds
 SCROLL_MAX_STEPS = 200     # Max scroll steps
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
+FAILURE_FILENAME = "failed-downloads.json"
+MIN_FILE_BYTES = 101
+MAX_RETRY_WAIT = 60
 
 console = Console(force_terminal=True, legacy_windows=False)
 
@@ -76,30 +83,44 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 
+def is_https_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and not any(ch.isspace() for ch in value)
+            and "\\" not in value
+            and parsed.username is None
+            and parsed.port != 0
+        )
+    except ValueError:
+        return False
+
+
 def parse_alltuu_url(url: str) -> str:
     """Validate an Alltuu URL (or bare album ID) and extract its album ID."""
     value = url.strip()
     if re.fullmatch(r"[a-fA-F0-9]{32}", value):
         return value.lower()
 
+    if not is_https_url(value):
+        raise ValueError("Expected a valid HTTPS Alltuu album URL or 32-character album ID")
     parsed = urlparse(value)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or (
-        host not in ALLOWED_ALLTUU_HOSTS and not host.endswith(".alltuu.com")
-    ):
+    if host not in ALLOWED_ALLTUU_HOSTS and not host.endswith(".alltuu.com"):
         raise ValueError(
             "Expected an HTTPS Alltuu album URL or a 32-character album ID"
         )
 
-    patterns = [
-        r'/album/([a-fA-F0-9]{32})',
-        r'shortName=([a-fA-F0-9]{32})',
-        r'albumId=([a-fA-F0-9]{32})',
-    ]
-    for pat in patterns:
-        m = re.search(pat, value)
-        if m:
-            return m.group(1).lower()
+    match = re.search(r"/album/([a-fA-F0-9]{32})(?:/|$)", parsed.path)
+    if match:
+        return match.group(1).lower()
+    query = parse_qs(parsed.query)
+    for key in ("shortName", "albumId"):
+        for album_id in query.get(key, []):
+            if re.fullmatch(r"[a-fA-F0-9]{32}", album_id):
+                return album_id.lower()
     raise ValueError("Cannot extract an album ID from the supplied Alltuu URL")
 
 
@@ -110,6 +131,17 @@ def normalize_album_url(value: str, album_id: str) -> str:
     return value.strip()
 
 
+def fit_component(stem: str, ext: str, suffix: str = "", limit: int = MAX_COMPONENT_LENGTH) -> str:
+    # Keep suffixes unique even when a source filename uses the entire budget.
+    if len(ext) > min(16, limit // 2):
+        ext = ""
+    tail = suffix + ext
+    stem = stem[:max(1, limit - len(tail))]
+    while len((stem + tail).encode("utf-8")) > 240 and len(stem) > 1:
+        stem = stem[:-1]
+    return (stem.rstrip(" .") or "_") + tail
+
+
 def sanitize_component(value: str, fallback: str, max_length: int = MAX_COMPONENT_LENGTH) -> str:
     """Create one portable, non-traversing filesystem path component."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value))
@@ -117,25 +149,19 @@ def sanitize_component(value: str, fallback: str, max_length: int = MAX_COMPONEN
     if not cleaned or cleaned in {".", ".."}:
         cleaned = fallback
 
-    stem, ext = os.path.splitext(cleaned)
-    if stem.upper() in WINDOWS_RESERVED_NAMES:
-        stem = f"_{stem}"
-        cleaned = f"{stem}{ext}"
-
-    if len(cleaned) > max_length:
-        stem, ext = os.path.splitext(cleaned)
-        keep = max(1, max_length - len(ext))
-        cleaned = f"{stem[:keep]}{ext}"
-    return cleaned or fallback
+    if cleaned.split(".", 1)[0].rstrip().upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return fit_component(*os.path.splitext(cleaned), limit=max_length)
 
 
 def resolve_output_directory(base: str, title: str, album_id: str) -> Path:
     """Resolve a title-based output directory while keeping it below the chosen base."""
     output_base = Path(base).expanduser().resolve()
     safe_title = sanitize_component(title, f"alltuu_{album_id[:8]}")
-    output_dir = (output_base / safe_title).resolve()
-    if os.path.commonpath((str(output_base), str(output_dir))) != str(output_base):
-        raise ValueError("Album title resolved outside the selected output directory")
+    output_dir = output_base / safe_title
+    if (output_dir.parent != output_base or output_dir.is_symlink()
+            or output_dir.resolve() != output_dir):
+        raise ValueError("Choose a regular album directory")
     return output_dir
 
 
@@ -155,8 +181,8 @@ def worker_count(value: str) -> int:
 
 def nonnegative_float(value: str) -> float:
     number = float(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError("must be zero or greater")
+    if number < 0 or not math.isfinite(number):
+        raise argparse.ArgumentTypeError("must be finite and zero or greater")
     return number
 
 
@@ -229,7 +255,7 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
         if not album_title:
             album_title = f"alltuu_album_{album_id[:8]}"
         album_title = album_title.replace('\n', ' ').replace('\r', '').strip()
-        console.print(f"[green]  Title: {album_title}[/green]")
+        console.print(f"[green]  Title: {escape(album_title)}[/green]")
 
         # --- Install fetch/XHR interceptor ---
         # Captures photo data from all fplN API responses with deduplication
@@ -366,13 +392,18 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
                 }
                 const el = document.querySelector('.pcAlbum');
                 const vm = el && el.__vue__ ? el.__vue__ : null;
-                const defaultSeg = vm ? vm.$data.nowClassify.id : null;
-                const origClassify = vm ? Object.assign({}, vm.$data.nowClassify) : null;
+                const current = vm && vm.$data && vm.$data.nowClassify;
+                const defaultSeg = current ? current.id : null;
+                const origClassify = current ? Object.assign({}, current) : null;
                 resolve({segments, defaultSeg, origClassify});
             });
         """)
 
-        segments = seg_data.get('segments', {})
+        if not isinstance(seg_data, dict):
+            raise ValueError("Missing segment metadata")
+        segments = seg_data.get('segments') or {}
+        if not isinstance(segments, dict):
+            segments = {}
         default_seg = seg_data.get('defaultSeg')
         orig_classify = seg_data.get('origClassify')
 
@@ -383,14 +414,19 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
             console.print("[yellow]  No segments found, falling back to scroll mode[/yellow]")
             return _fallback_scroll_extract(driver, album_title, album_id)
 
-        expected_total = sum(segments[s].get('t', 0) for s in seg_ids)
+        segment_counts = {}
+        for sid in seg_ids:
+            segment = segments[sid]
+            count = str(segment.get('t', 0)) if isinstance(segment, dict) else ""
+            segment_counts[sid] = int(count) if count.isdecimal() and len(count) <= 12 else 0
+        expected_total = sum(segment_counts.values())
+        extraction_errors = False
         console.print(
             f"[green]  Found {len(seg_ids)} segment(s), "
             f"expected {expected_total} photos total[/green]"
         )
         for sid in seg_ids:
-            t = segments[sid].get('t', 0)
-            console.print(f"    Segment {sid}: ~{t} photos")
+            console.print(f"    Segment {sid}: ~{segment_counts[sid]} photos", markup=False)
 
         # --- Load all segments ---
         console.print("[cyan]▶ Loading all segments...[/cyan]")
@@ -406,8 +442,8 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
                 "return window.__capturedPhotos.length"
             )
             console.print(
-                f"\n[cyan]  [Default] Scrolling segment {default_seg_str} "
-                f"(~{segments[default_seg_str].get('t', 0)} expected, "
+                f"\n[cyan]  Default segment {escape(default_seg_str)} "
+                f"(~{segment_counts[default_seg_str]} expected, "
                 f"{before_count} captured)...[/cyan]"
             )
             scroll_result = driver.execute_script("""
@@ -431,7 +467,8 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
                 });
             """)
             if 'error' in scroll_result:
-                console.print(f"[red]    Error: {scroll_result['error']}[/red]")
+                extraction_errors = True
+                console.print("[red]    Segment scrolling failed[/red]")
             else:
                 new_photos = scroll_result.get('total', 0) - before_count
                 steps = scroll_result.get('steps', 0)
@@ -445,13 +482,13 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
         other_segs = [s for s in seg_ids if s != default_seg_str]
 
         for i, seg_id in enumerate(other_segs):
-            seg_expected = segments[seg_id].get('t', 0)
+            seg_expected = segment_counts[seg_id]
             before_count = driver.execute_script(
                 "return window.__capturedPhotos.length"
             )
-            seg_label = f"[{i+2}/{len(seg_ids)}]" if len(seg_ids) > 1 else "[1/1]"
+            seg_label = f"{i + 1 + int(default_seg_str in seg_ids)}/{len(seg_ids)}"
             console.print(
-                f"\n[cyan]  {seg_label} Switching to segment {seg_id} "
+                f"\n[cyan]  {seg_label} Switching to segment {escape(seg_id)} "
                 f"(~{seg_expected} expected, {before_count} captured)...[/cyan]"
             )
 
@@ -549,7 +586,8 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
             """, classify_obj)
 
             if 'error' in load_result:
-                console.print(f"[red]    Error: {load_result['error']}[/red]")
+                extraction_errors = True
+                console.print("[red]    Segment loading failed[/red]")
             else:
                 new_photos = load_result.get('newPhotos', 0)
                 pages = load_result.get('totalPages', 0)
@@ -560,7 +598,7 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
                 )
 
         # --- Extract final results ---
-        photos = driver.execute_script("return window.__capturedPhotos")
+        photos = driver.execute_script("return window.__capturedPhotos") or []
 
         console.print(
             f"\n[bold green]✓ Extracted {len(photos)} photos "
@@ -570,13 +608,12 @@ def extract_photos(album_id: str, album_url: str, headless: bool = True) -> dict
         return {
             'title': album_title,
             'total_expected': expected_total,
+            'extraction_errors': extraction_errors,
             'photos': photos or [],
         }
 
     except Exception as e:
-        console.print(f"[red]Browser extraction failed: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Browser extraction failed: {type(e).__name__}[/red]")
         return {'title': f'alltuu_{album_id[:8]}', 'total_expected': 0, 'photos': []}
     finally:
         if driver:
@@ -620,7 +657,7 @@ def _fallback_scroll_extract(driver, album_title, album_id):
         });
     """)
 
-    photos = driver.execute_script("return window.__capturedPhotos")
+    photos = driver.execute_script("return window.__capturedPhotos") or []
     total = scroll_result.get('total', len(photos))
     steps = scroll_result.get('steps', 0)
     mode = scroll_result.get('mode', 'unknown')
@@ -635,13 +672,20 @@ def _fallback_scroll_extract(driver, album_title, album_id):
     }
 
 
-def select_photo_url(photo: dict) -> str:
+PHOTO_URL_KEYS = ("originalUrl", "bigUrl", "url1920", "thumbnailUrl")
+
+
+def photo_source(photo: dict):
     """Choose the best available HTTPS image URL."""
-    for key in ("originalUrl", "bigUrl", "url1920", "thumbnailUrl"):
+    for key in PHOTO_URL_KEYS:
         value = str(photo.get(key) or "").strip()
-        if value and urlparse(value).scheme == "https":
-            return value
-    return ""
+        if value and is_https_url(value):
+            return key, value
+    return None, ""
+
+
+def select_photo_url(photo: dict) -> str:
+    return photo_source(photo)[1]
 
 
 def prepare_download_items(photos: list) -> list:
@@ -650,32 +694,39 @@ def prepare_download_items(photos: list) -> list:
     counts = {}
     for index, photo in enumerate(photos, start=1):
         fallback = f"photo_{index:06d}.jpg"
-        name = sanitize_component(photo.get("name") or fallback, fallback)
+        raw_name = str(photo.get("name") or fallback)
+        # Avoid storing signed URLs when a malformed record uses one as its name.
+        if "://" in raw_name:
+            raw_name = fallback
+        name = sanitize_component(raw_name, fallback)
         if not os.path.splitext(name)[1]:
-            name += ".jpg"
+            name = fit_component(name, ".jpg")
         candidates.append(name)
         key = name.casefold()
         counts[key] = counts.get(key, 0) + 1
 
     items = []
-    used = set()
+    used = {FAILURE_FILENAME}
     for index, (photo, name) in enumerate(zip(photos, candidates), start=1):
         target = name
         if counts[name.casefold()] > 1:
             stem, ext = os.path.splitext(name)
+            raw_id = str(photo.get("id") or f"{index:06d}")
             identity = sanitize_component(
-                str(photo.get("id") or f"{index:06d}"),
+                raw_id if "://" not in raw_id else f"{index:06d}",
                 f"{index:06d}",
                 max_length=40,
             )
-            target = f"{stem}_{identity}{ext}"
+            target = fit_component(stem, ext, "_" + identity)
 
-        key = target.casefold()
-        if key in used:
-            stem, ext = os.path.splitext(target)
-            target = f"{stem}_{index:06d}{ext}"
-            key = target.casefold()
-        used.add(key)
+        stem, ext = os.path.splitext(target)
+        counter = index
+        while target.casefold() in used or target.lower().endswith(".part"):
+            if ext.lower() == ".part":
+                stem, ext = target, ".jpg"
+            target = fit_component(stem, ext, f"_{counter:06d}")
+            counter += 1
+        used.add(target.casefold())
         items.append((photo, target))
     return items
 
@@ -685,13 +736,96 @@ def retry_after_seconds(value: Optional[str]) -> Optional[float]:
     if not value:
         return None
     try:
-        return max(0.0, float(value))
-    except ValueError:
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    except (TypeError, ValueError):
         try:
             retry_at = parsedate_to_datetime(value)
             return max(0.0, retry_at.timestamp() - time.time())
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return None
+
+
+@contextmanager
+def temporary_output(directory: Path):
+    """Own just this attempt's staging file, even when a task is cancelled."""
+    handle = tempfile.NamedTemporaryFile(
+        mode="wb", prefix=".alltuu-", suffix=".part", dir=directory, delete=False,
+    )
+    path = Path(handle.name)
+    try:
+        with handle:
+            yield handle, path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def publish_new(source: Path, target: Path) -> None:
+    """Publish without replacing a file created by another process."""
+    if os.name == "nt":
+        source.rename(target)  # Windows refuses to rename onto an existing path.
+    else:
+        os.link(source, target)  # The context manager removes the staging name.
+
+
+def failure(name: str, reason: str) -> dict:
+    return {"status": "failed", "name": name, "error": reason}
+
+
+def save_failures(output_dir: Path, failures: list, *, clear_previous=True) -> Path:
+    """Replace only a prior downloader report, never arbitrary user data."""
+    target = output_dir / FAILURE_FILENAME
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError("Failure report path is not a regular file")
+    previous = target.exists()
+    if previous:
+        try:
+            records = json.loads(target.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError):
+            records = None
+        if not (isinstance(records, list) and records and all(
+            isinstance(row, dict) and set(row) == {"name", "status", "error"}
+            and row["status"] == "failed" and isinstance(row["name"], str)
+            and isinstance(row["error"], str) for row in records
+        )):
+            if failures:
+                raise ValueError("Failure report path contains an unrelated file")
+            return target
+    if failures:
+        with temporary_output(output_dir) as (handle, staged):
+            handle.write(json.dumps(failures, ensure_ascii=False, indent=2).encode("utf-8"))
+            handle.close()
+            if previous:
+                staged.replace(target)
+            else:
+                publish_new(staged, target)
+    elif previous and clear_previous:
+        target.unlink()
+    return target
+
+
+async def save_response(resp, filepath: Path, progress: Progress, task_id):
+    """Validate streaming response metadata before committing its bytes."""
+    mime = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if mime and not (mime.startswith("image/") or mime == "application/octet-stream"):
+        return failure(filepath.name, "Unexpected response content type")
+
+    with temporary_output(filepath.parent) as (handle, staged):
+        written = 0
+        async for chunk in resp.content.iter_chunked(256 * 1024):
+            chunk_size = len(chunk)
+            progress.advance(task_id, chunk_size)
+            handle.write(chunk)
+            written += chunk_size
+        handle.close()
+        if written < MIN_FILE_BYTES:
+            raise ValueError("Response too small")
+        length = resp.headers.get("Content-Length")
+        if length is not None and not resp.headers.get("Content-Encoding"):
+            if int(length) != written:
+                raise ValueError("Incomplete response")
+        publish_new(staged, filepath)
+    return {"status": "downloaded", "name": filepath.name}
 
 
 async def download_single(
@@ -706,22 +840,21 @@ async def download_single(
     request_timeout: int,
     request_delay: float,
 ):
-    """Download one photo to a temporary file and atomically finalize it."""
+    """Download one photo, counting repeated payloads and never deleting old files."""
     url = select_photo_url(photo)
     if not url:
-        return {"status": "failed", "name": target_name, "error": "No HTTPS image URL"}
+        return failure(target_name, "No HTTPS image URL")
 
     filepath = output_dir / target_name
-    part_path = filepath.with_name(f"{filepath.name}.part")
-
-    if filepath.exists() and filepath.stat().st_size > 100:
-        return {"status": "skipped", "name": target_name}
+    if filepath.is_symlink():
+        return failure(target_name, "Target is a link")
     if filepath.exists():
-        filepath.unlink()
-    if part_path.exists():
-        part_path.unlink()
+        if filepath.is_file() and filepath.stat().st_size >= MIN_FILE_BYTES:
+            return {"status": "skipped", "name": target_name}
+        return failure(target_name, "Target exists; inspect it before retrying")
 
     for attempt in range(max_retries):
+        delay = RETRY_DELAY * (attempt + 1)
         try:
             async with semaphore:
                 if request_delay:
@@ -729,53 +862,29 @@ async def download_single(
                 async with session.get(
                     url,
                     timeout=aiohttp.ClientTimeout(total=request_timeout),
+                    allow_redirects=False,
                 ) as resp:
                     if resp.status == 200:
-                        content_type = resp.headers.get("Content-Type", "").lower()
-                        if content_type.startswith(("text/", "application/json")):
-                            raise ValueError(
-                                f"Unexpected response content type: {content_type}"
-                            )
-
-                        written = 0
-                        with part_path.open("wb") as handle:
-                            async for chunk in resp.content.iter_chunked(256 * 1024):
-                                chunk_size = len(chunk)
-                                progress.advance(task_id, chunk_size)
-                                handle.write(chunk)
-                                written += chunk_size
-                        if written <= 100:
-                            raise ValueError("Downloaded file is unexpectedly small")
-
-                        part_path.replace(filepath)
-                        return {"status": "downloaded", "name": target_name}
-                    if resp.status in {401, 403, 404}:
-                        return {
-                            "status": "failed",
-                            "name": target_name,
-                            "error": f"HTTP {resp.status}",
-                        }
-                    if attempt < max_retries - 1:
-                        retry_after = retry_after_seconds(
-                            resp.headers.get("Retry-After")
-                        )
+                        return await save_response(resp, filepath, progress, task_id)
+                    reason = f"HTTP {resp.status}"
+                    if resp.status not in (408, 429) and not 500 <= resp.status < 600:
+                        return failure(target_name, reason)
+                    retry_after = retry_after_seconds(resp.headers.get("Retry-After"))
+                    if retry_after is not None:
+                        if retry_after > MAX_RETRY_WAIT:
+                            return failure(target_name, reason + " (retry later)")
                         delay = retry_after
-                        if delay is None:
-                            delay = RETRY_DELAY * (attempt + 1)
-                        await asyncio.sleep(min(delay, 60.0))
-        except Exception as exc:
-            if part_path.exists():
-                part_path.unlink()
-            if attempt < max_retries - 1:
-                await asyncio.sleep(RETRY_DELAY * (attempt + 1))
-            else:
-                return {
-                    "status": "failed",
-                    "name": target_name,
-                    "error": str(exc) or exc.__class__.__name__,
-                }
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, ValueError) as exc:
+            # HTTP exception text may contain a signed URL.
+            reason = type(exc).__name__
+        except OSError as exc:
+            return failure(target_name, type(exc).__name__)
+        if attempt + 1 == max_retries:
+            return failure(target_name, reason)
+        # Release the response and concurrency slot before backing off.
+        await asyncio.sleep(min(delay, MAX_RETRY_WAIT))
 
-    return {"status": "failed", "name": target_name, "error": "Retry limit reached"}
+    return failure(target_name, "Retry limit reached")
 
 
 async def download_all(
@@ -785,8 +894,11 @@ async def download_all(
     max_retries: int,
     request_timeout: int,
     request_delay: float,
+    *,
+    extraction_complete: bool = True,
 ):
     """Download all photos concurrently."""
+    photos = [p if isinstance(p, dict) else {} for p in photos]
     total = len(photos)
     semaphore = asyncio.Semaphore(workers)
     download_items = prepare_download_items(photos)
@@ -798,28 +910,30 @@ async def download_all(
         sizes = []
     estimate = filesize.decimal(sum(sizes)) if sizes and min(sizes) > 0 else "unknown"
 
-    has_original = sum(1 for p in photos if p.get('originalUrl'))
-    has_big = sum(1 for p in photos if not p.get('originalUrl') and p.get('bigUrl'))
-    has_thumb = sum(
-        1 for p in photos
-        if not p.get('originalUrl') and not p.get('bigUrl') and p.get('thumbnailUrl')
-    )
+    sources = dict.fromkeys(PHOTO_URL_KEYS, 0)
+    for photo in photos:
+        key, _ = photo_source(photo)
+        if key:
+            sources[key] += 1
+    unavailable = total - sum(sources.values())
 
     console.print()
     console.print(
         Panel(
             f"Photos: [bold]{total}[/bold]\n"
-            f"  Original: {has_original}  |  Big: {has_big}  |  Thumb: {has_thumb}\n"
+            f"  Original: {sources['originalUrl']}  |  Big: {sources['bigUrl']}  |  "
+            f"1920: {sources['url1920']}  |  Thumb: {sources['thumbnailUrl']}\n"
+            f"Missing HTTPS URL: {unavailable}\n"
             f"Est. album size: [bold]{estimate}[/bold]\n"
             f"Workers: [bold]{workers}[/bold]\n"
             f"Request delay: [bold]{request_delay:.2f}s[/bold]\n"
-            f"Save to: [bold]{output_dir}[/bold]",
+            f"Save to: [bold]{escape(str(output_dir))}[/bold]",
             title="Download Overview",
             border_style="blue",
         )
     )
 
-    if has_thumb > 0 and has_original == 0:
+    if sources["thumbnailUrl"] and sources["thumbnailUrl"] == total - unavailable:
         console.print(
             "[yellow]⚠ Only thumbnail URLs available; images may not be full resolution[/yellow]"
         )
@@ -861,37 +975,25 @@ async def download_all(
                     transfer, byte_id, semaphore,
                     max_retries, request_timeout, request_delay,
                 )
+            except Exception as exc:
+                return failure(target_name, type(exc).__name__)
             finally:
                 files.advance(file_id)
 
         with Live(Group(files, transfer), console=console):
             tasks = [process_photo(photo, name) for photo, name in download_items]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks)
 
-    normalized_results = []
-    for result in results:
-        if isinstance(result, Exception):
-            normalized_results.append(
-                {"status": "failed", "name": "unknown", "error": str(result)}
-            )
-        else:
-            normalized_results.append(result)
-
-    downloaded = sum(1 for r in normalized_results if r["status"] == "downloaded")
-    skipped = sum(1 for r in normalized_results if r["status"] == "skipped")
-    failed_results = [r for r in normalized_results if r["status"] == "failed"]
+    downloaded = sum(1 for r in results if r["status"] == "downloaded")
+    skipped = sum(1 for r in results if r["status"] == "skipped")
+    failed_results = [r for r in results if r["status"] == "failed"]
     fail = len(failed_results)
     elapsed = time.monotonic() - start_time
     received = transfer.tasks[byte_id].completed
 
-    failure_manifest = output_dir / "failed-downloads.json"
-    if failed_results:
-        failure_manifest.write_text(
-            json.dumps(failed_results, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    elif failure_manifest.exists():
-        failure_manifest.unlink()
+    failure_manifest = save_failures(
+        output_dir, failed_results, clear_previous=bool(total and extraction_complete)
+    )
 
     console.print()
     table = Table(title="Download Complete", box=box.ROUNDED)
@@ -901,18 +1003,18 @@ async def download_all(
     table.add_row("Already present", f"{skipped}")
     if fail > 0:
         table.add_row("Failed", f"[red]{fail}[/red]")
-        table.add_row("Failure list", str(failure_manifest))
+        table.add_row("Failure list", escape(str(failure_manifest)))
     table.add_row("Time", f"{elapsed:.1f}s")
     table.add_row("Received this run", filesize.decimal(received))
     if elapsed > 0:
         table.add_row("Average speed", f"{filesize.decimal(received / elapsed)}/s")
-    table.add_row("Saved to", str(output_dir))
+    table.add_row("Saved to", escape(str(output_dir)))
     console.print(table)
 
     return downloaded + skipped, fail
 
 
-def main():
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Alltuu (喔图) Batch Photo Downloader — "
                     "organize downloads from albums you are authorized to access.",
@@ -944,7 +1046,7 @@ def main():
     )
     parser.add_argument(
         "--retries", type=positive_int, default=DEFAULT_RETRIES,
-        help=f"Max retries per photo (default: {DEFAULT_RETRIES})",
+        help=f"Max attempts per photo, including the first (default: {DEFAULT_RETRIES})",
     )
     parser.add_argument(
         "--request-delay", type=nonnegative_float, default=DEFAULT_REQUEST_DELAY,
@@ -958,7 +1060,7 @@ def main():
         help="Show browser window (useful for debugging)",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     console.print(
         Panel(
@@ -972,35 +1074,44 @@ def main():
 
     try:
         album_id = parse_alltuu_url(album_url)
-        console.print(f"[green]✓ Album ID: {album_id}[/green]")
+        console.print("[green]✓ Album input accepted[/green]")
     except ValueError as e:
         console.print(f"[red]✗ {e}[/red]")
-        sys.exit(1)
+        return 1
 
     album_url = normalize_album_url(album_url, album_id)
+    try:
+        return run_album(args, album_id, album_url)
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted. Completed files are preserved.[/yellow]")
+        return 130
+    except ImportError:
+        console.print("[red]Install the dependencies listed in requirements.txt.[/red]")
+    except (OSError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Cannot finish this album ({type(exc).__name__}). "
+                      "Check the output directory and failed-downloads.json.[/red]")
+    return 1
 
+
+def run_album(args, album_id: str, album_url: str) -> int:
     # --- Extract photos ---
     result = extract_photos(album_id, album_url, headless=not args.no_headless)
     photos = result.get('photos', [])
     title = result.get('title', f'alltuu_{album_id[:8]}')
 
-    if not photos:
+    if not isinstance(photos, list) or not photos:
         console.print("[red]✗ No photos extracted[/red]")
         console.print(
             "[yellow]Possible causes: password-protected album, "
             "expired link, or network issue[/yellow]"
         )
-        sys.exit(1)
+        return 1
 
-    # Filter photos with valid URLs
-    valid_photos = [
-        p for p in photos
-        if select_photo_url(p)
-    ]
-    console.print(
-        f"[green]✓ {len(valid_photos)} valid photos "
-        f"(from {len(photos)} records)[/green]"
-    )
+    incomplete = result.get("extraction_errors", False)
+    expected = result.get("total_expected", 0)
+    if expected and len(photos) < expected:
+        console.print("[yellow]Fewer unique records than estimated. "
+                      "Check the album for overlaps or missing photos.[/yellow]")
 
     # --- Create output directory ---
     output_dir = resolve_output_directory(args.output, title, album_id)
@@ -1009,25 +1120,29 @@ def main():
     # --- Download ---
     success, fail = asyncio.run(
         download_all(
-            valid_photos, output_dir,
+            photos, output_dir,
             workers=args.workers,
             max_retries=args.retries,
             request_timeout=args.timeout,
             request_delay=args.request_delay,
+            extraction_complete=not incomplete and len(photos) >= expected,
         )
     )
 
     if success > 0:
         console.print(
-            f"\n[bold green]✓ Done! {success} photos saved to:[/bold green]\n"
-            f"  [bold]{output_dir}[/bold]"
+            f"\n[bold green]✓ {success} downloaded or already present[/bold green]\n"
+            f"  [bold]{escape(str(output_dir))}[/bold]"
         )
     if fail > 0:
         console.print(
             f"[yellow]⚠ {fail} photo(s) failed. "
             f"Re-run to retry (already downloaded files are skipped).[/yellow]"
         )
+    if incomplete:
+        console.print("[yellow]Some album segments could not be loaded.[/yellow]")
+    return 1 if fail or incomplete else 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
