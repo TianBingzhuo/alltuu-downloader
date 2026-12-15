@@ -27,14 +27,16 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
-from rich.console import Console
+from rich import filesize
+from rich.console import Console, Group
+from rich.live import Live
 from rich.progress import (
     Progress,
     SpinnerColumn,
     BarColumn,
     TextColumn,
     TimeRemainingColumn,
-    DownloadColumn,
+    FileSizeColumn,
     TransferSpeedColumn,
     TaskProgressColumn,
 )
@@ -738,10 +740,10 @@ async def download_single(
                         written = 0
                         with part_path.open("wb") as handle:
                             async for chunk in resp.content.iter_chunked(256 * 1024):
-                                handle.write(chunk)
                                 chunk_size = len(chunk)
-                                written += chunk_size
                                 progress.advance(task_id, chunk_size)
+                                handle.write(chunk)
+                                written += chunk_size
                         if written <= 100:
                             raise ValueError("Downloaded file is unexpectedly small")
 
@@ -789,10 +791,12 @@ async def download_all(
     semaphore = asyncio.Semaphore(workers)
     download_items = prepare_download_items(photos)
 
-    total_size = sum(
-        float(p.get('size', 0)) for p in photos if p.get('size')
-    )
-    total_size_mb = total_size / (1024 * 1024) if total_size > 0 else 0
+    # Metadata may be missing or describe a different resolution.
+    try:
+        sizes = [int(p.get("size") or 0) for p in photos]
+    except (TypeError, ValueError, OverflowError):
+        sizes = []
+    estimate = filesize.decimal(sum(sizes)) if sizes and min(sizes) > 0 else "unknown"
 
     has_original = sum(1 for p in photos if p.get('originalUrl'))
     has_big = sum(1 for p in photos if not p.get('originalUrl') and p.get('bigUrl'))
@@ -806,7 +810,7 @@ async def download_all(
         Panel(
             f"Photos: [bold]{total}[/bold]\n"
             f"  Original: {has_original}  |  Big: {has_big}  |  Thumb: {has_thumb}\n"
-            f"Est. size: [bold]{total_size_mb:.1f} MB[/bold]\n"
+            f"Est. album size: [bold]{estimate}[/bold]\n"
             f"Workers: [bold]{workers}[/bold]\n"
             f"Request delay: [bold]{request_delay:.2f}s[/bold]\n"
             f"Save to: [bold]{output_dir}[/bold]",
@@ -829,31 +833,39 @@ async def download_all(
     }
 
     connector = aiohttp.TCPConnector(limit=workers, limit_per_host=workers)
-    start_time = time.time()
+    start_time = time.monotonic()
 
     async with aiohttp.ClientSession(headers=headers, connector=connector) as session:
-        with Progress(
+        files = Progress(
             SpinnerColumn(),
-            TextColumn("[bold blue]{task.description}"),
-            BarColumn(bar_width=40),
+            TextColumn("[bold blue]Processed {task.completed}/{task.total} files"),
+            BarColumn(),
             TaskProgressColumn(),
-            TextColumn("•"),
-            DownloadColumn(),
-            TransferSpeedColumn(),
             TimeRemainingColumn(),
             console=console,
-        ) as progress:
-            task_total = total_size if total_size > 0 else None
-            task_id = progress.add_task("Downloading", total=task_total)
+        )
+        transfer = Progress(
+            TextColumn("Received this run"),
+            FileSizeColumn(),
+            TransferSpeedColumn(),
+            console=console,
+        )
+        file_id = files.add_task("Files", total=total)
+        # Retries consume bandwidth again, while skipped files consume none.
+        byte_id = transfer.add_task("Received", total=None)
 
-            tasks = [
-                download_single(
+        async def process_photo(photo, target_name):
+            try:
+                return await download_single(
                     session, photo, target_name, output_dir,
-                    progress, task_id, semaphore,
+                    transfer, byte_id, semaphore,
                     max_retries, request_timeout, request_delay,
                 )
-                for photo, target_name in download_items
-            ]
+            finally:
+                files.advance(file_id)
+
+        with Live(Group(files, transfer), console=console):
+            tasks = [process_photo(photo, name) for photo, name in download_items]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
     normalized_results = []
@@ -869,14 +881,8 @@ async def download_all(
     skipped = sum(1 for r in normalized_results if r["status"] == "skipped")
     failed_results = [r for r in normalized_results if r["status"] == "failed"]
     fail = len(failed_results)
-    elapsed = time.time() - start_time
-
-    actual_size = sum(
-        f.stat().st_size
-        for f in output_dir.iterdir()
-        if f.is_file() and not f.name.endswith(".part")
-    )
-    actual_mb = actual_size / (1024 * 1024)
+    elapsed = time.monotonic() - start_time
+    received = transfer.tasks[byte_id].completed
 
     failure_manifest = output_dir / "failed-downloads.json"
     if failed_results:
@@ -897,9 +903,9 @@ async def download_all(
         table.add_row("Failed", f"[red]{fail}[/red]")
         table.add_row("Failure list", str(failure_manifest))
     table.add_row("Time", f"{elapsed:.1f}s")
-    table.add_row("Size", f"{actual_mb:.1f} MB")
+    table.add_row("Received this run", filesize.decimal(received))
     if elapsed > 0:
-        table.add_row("Speed", f"{actual_mb / elapsed:.1f} MB/s")
+        table.add_row("Average speed", f"{filesize.decimal(received / elapsed)}/s")
     table.add_row("Saved to", str(output_dir))
     console.print(table)
 
