@@ -22,6 +22,12 @@ A command-line tool for albums you have permission to download. Rerun a job to s
 
 [Issues](https://github.com/TianBingzhuo/alltuu-downloader/issues) and [pull requests](https://github.com/TianBingzhuo/alltuu-downloader/pulls) are welcome. A small failing test, clearer wording or a reproducible example helps. Use synthetic inputs and redact private album links, signed URLs, photographs and credentials. For code changes, run the offline tests below and tell us what you checked.
 
+**Maintenance · 维护节奏**
+
+维护者可投入的时间有限，会借助 AI 工具按需维护，不定期重构。维护者会尽量审阅并合并符合项目范围、可复现或有测试支持的改进。回复和发布没有固定时间，也无法保证每个 PR 都会合并。
+
+The maintainer has limited time and uses AI tools for maintenance and occasional refactoring. Reproducible fixes and well-tested improvements that fit the project will be reviewed for inclusion as time permits. There is no fixed review or release schedule, and not every pull request can be merged.
+
 ## What It Does
 
 - Discovers the date or photographer segments exposed by the loaded album page.
